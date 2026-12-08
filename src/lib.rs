@@ -37,7 +37,7 @@ use sea_orm::{
     EntityTrait, ExprTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
 };
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -786,71 +786,23 @@ async fn load_template(
     }
 }
 
-async fn add_raw_template(
-    tera: &mut Tera,
-    template_root: &Path,
-    override_root: &Path,
-    name: &str,
-    contents: &str,
-) -> Result<(), SiteError> {
-    if let Err(err) = tera.add_raw_template(name, contents) {
-        if let tera::ErrorKind::MissingParent { parent, .. } = &err.kind {
-            if tera
-                .get_template_names()
-                .collect::<Vec<_>>()
-                .contains(&parent.as_str())
-            {
-                error!(
-                    "Parent template {} is reportedly missing but already exists in tera, cannot resolve!",
-                    parent
-                );
-                return Err(SiteError::from(err));
-            }
-            debug!("Need to load a parent first!");
-            let parent_contents = load_template(template_root, override_root, parent).await?;
-            Box::pin(add_raw_template(
-                tera,
-                template_root,
-                override_root,
-                parent,
-                &parent_contents,
-            ))
-            .await?;
-            tera.add_raw_template(name, contents)
-                .map_err(SiteError::from)
-        } else {
-            Err(SiteError::from(err))
-        }
-    } else {
-        Ok(())
-    }
-}
-
 async fn load_site_templates(
     template_root: &Path,
     override_root: &Path,
 ) -> Result<Tera, SiteError> {
     let mut tera = Tera::default();
-    tera.autoescape_on(vec![]);
+    tera.autoescape_on(Vec::<&str>::new());
+    tera.register_filter("date", tera_contrib::dates::date);
 
-    let mut loaded_templates = HashSet::new();
-
-    for required_file in REQUIRED_TEMPLATES.iter() {
-        let contents = load_template(template_root, override_root, required_file).await?;
-        add_raw_template(
-            &mut tera,
-            template_root,
-            override_root,
-            required_file,
-            &contents,
-        )
-        .await
-        .inspect_err(|error| error!(error=?error, "failed to load required template"))?;
-        loaded_templates.insert(required_file.to_string());
-        debug!("Loaded required template {}", required_file);
+    let mut templates = BTreeMap::new();
+    for &name in REQUIRED_TEMPLATES.iter().chain(&["base_template.html"]) {
+        templates.insert(
+            name.to_string(),
+            load_template(template_root, override_root, name).await?,
+        );
     }
 
-    let mut template_dir_glob = glob::glob(
+    let template_dir_glob = glob::glob(
         template_root
             .join("**/*.html")
             .to_str()
@@ -858,23 +810,36 @@ async fn load_site_templates(
     )
     .map_err(|error| SiteError::internal(format!("failed to read template directory: {error}")))?;
 
-    while let Some(Ok(path)) = template_dir_glob.next() {
-        if path.is_file()
-            && let Some(filename) = path.file_name().and_then(|name| name.to_str())
-            && !loaded_templates.contains(filename)
-            && (filename.ends_with(".html") || filename.ends_with(".xml"))
+    for path in template_dir_glob.flatten() {
+        if let Some(name) = path.file_name().and_then(|name| name.to_str())
+            && !templates.contains_key(name)
+            && path.is_file()
         {
             let contents = fs::read_to_string(&path).await.inspect_err(
                 |err| error!(error=?err, path=?path.display(), "Failed to read template!"),
             )?;
-            add_raw_template(&mut tera, template_root, override_root, filename, &contents).await?;
-
-            loaded_templates.insert(filename.to_string());
-            debug!("Loaded template {}", filename);
+            templates.insert(name.to_string(), contents);
         }
     }
 
-    Ok(tera)
+    // Tera 2 validates include and component references at registration time.
+    // Register as a batch so a dependency need not sort before its caller.
+    loop {
+        match tera.add_raw_templates(&templates) {
+            Ok(()) => return Ok(tera),
+            Err(err) => {
+                if let tera::ErrorKind::MissingParent { parent, .. } = err.kind()
+                    && !templates.contains_key(parent)
+                {
+                    let contents = load_template(template_root, override_root, parent).await?;
+                    templates.insert(parent.clone(), contents);
+                } else {
+                    error!(error=?err, "Failed to load site templates");
+                    return Err(SiteError::from(err));
+                }
+            }
+        }
+    }
 }
 
 async fn copy_directory_recursive(
@@ -4442,7 +4407,22 @@ mod tests {
         let rendered_dir = TempDir::new().expect("failed to create rendered dir");
         let upload_root = TempDir::new().expect("failed to create upload dir");
 
-        let content = create_content_fixture(&db, site.id, PageType::Post, "hello", false).await;
+        let content = create_content(
+            &db,
+            NewContent {
+                site_id: site.id,
+                page_type: PageType::Post,
+                title: "Hello & goodbye".to_string(),
+                slug: "hello".to_string(),
+                page_content: "Body".to_string(),
+                draft: false,
+                creator_sub: "creator".to_string(),
+                created_at: None,
+                published_at: None,
+            },
+        )
+        .await
+        .expect("failed to create content");
         let _ = add_content_tag(
             &db,
             NewContentTag {
@@ -4469,8 +4449,13 @@ mod tests {
 
         let rendered_root = rendered_dir.path().join(site.short_name);
         assert!(fs::metadata(rendered_root.join("index.html")).await.is_ok());
-        assert!(fs::metadata(rendered_root.join("rss.xml")).await.is_ok());
-        assert!(fs::metadata(rendered_root.join("atom.xml")).await.is_ok());
+        for (feed, entry) in [("rss.xml", "<item>"), ("atom.xml", "<entry>")] {
+            let xml = fs::read_to_string(rendered_root.join(feed))
+                .await
+                .expect("failed to read feed");
+            assert!(xml.contains(entry));
+            assert!(xml.contains("<title>Hello &amp; goodbye</title>"));
+        }
         assert!(
             fs::metadata(rendered_root.join(content_route).join("index.html"))
                 .await
@@ -4500,16 +4485,23 @@ mod tests {
             .expect("failed to create template root");
         fs::write(
             template_root.join("base_template.html"),
-            r#"<!doctype html><html><body><div class="site-shell">{% block content %}{% endblock %}</div></body></html>"#,
+            r#"<!doctype html><html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body><div class="site-shell">{% block content %}{% endblock %}</div></body></html>"#,
         )
         .await
         .expect("failed to write base template");
         fs::write(
             template_root.join("page.html"),
-            r#"{% extends "base_template.html" %}{% block content %}<article data-template="custom-preview">{{title}}::{{content}}</article>{% endblock %}"#,
+            r#"{% extends "base_template.html" %}{% block content %}<article data-template="custom-preview">{{title}}::{{content}}{% include "z-footer.html" %}</article>{% endblock %}"#,
         )
         .await
         .expect("failed to write page template");
+
+        fs::write(
+            template_root.join("z-footer.html"),
+            r#"<footer>{{ "2026-12-08T23:30:00Z" | date(format="%Y-%m-%d %H:%M", timezone="Australia/Brisbane") }}</footer>"#,
+        )
+        .await
+        .expect("failed to write footer partial");
 
         let content =
             create_content_fixture(&db, site.id, PageType::Page, "preview-page", true).await;
@@ -4525,6 +4517,7 @@ mod tests {
 
         assert!(rendered.contains("data-template=\"custom-preview\""));
         assert!(rendered.contains("site-shell"));
+        assert!(rendered.contains("<footer>2026-12-09 09:30</footer>"));
     }
 
     #[tokio::test]
@@ -4540,7 +4533,7 @@ mod tests {
             .expect("failed to create template root");
         fs::write(
             template_root.join("base_template.html"),
-            r#"<!doctype html><html><body>{% block content %}{% endblock %}</body></html>"#,
+            r#"<!doctype html><html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body>{% block content %}{% endblock %}</body></html>"#,
         )
         .await
         .expect("failed to write base template");
@@ -4559,6 +4552,13 @@ mod tests {
 
         let content =
             create_content_fixture(&db, site.id, PageType::Page, "override-page", true).await;
+        fs::write(
+            override_root.path().join("base_template.html"),
+            r#"<html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body class="override-shell">{% block content %}{% endblock %}</body></html>"#,
+        )
+        .await
+        .expect("failed to write override base template");
+
         let rendered = render_content_preview_with_overrides(
             &db,
             site.id,
@@ -4570,6 +4570,7 @@ mod tests {
         .expect("failed to render preview");
 
         assert!(rendered.contains("data-template=\"override\""));
+        assert!(rendered.contains("class=\"override-shell\""));
         assert!(!rendered.contains("data-template=\"shared\""));
     }
 
@@ -4692,7 +4693,7 @@ mod tests {
             .expect("failed to create template root");
         fs::write(
             template_root.join("base_template.html"),
-            r#"<!doctype html><html><body>{% block content %}{% endblock %}</body></html>"#,
+            r#"<!doctype html><html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body>{% block content %}{% endblock %}</body></html>"#,
         )
         .await
         .expect("failed to write base template");
@@ -4747,7 +4748,7 @@ mod tests {
             .expect("failed to create template root");
         fs::write(
             template_root.join("base_template.html"),
-            r#"<!doctype html><html><body>{% block content %}{% endblock %}</body></html>"#,
+            r#"<!doctype html><html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body>{% block content %}{% endblock %}</body></html>"#,
         )
         .await
         .expect("failed to write base template");
@@ -4810,7 +4811,7 @@ mod tests {
             .expect("failed to create template root");
         fs::write(
             template_root.join("base_template.html"),
-            r#"<!doctype html><html><body>{% block content %}{% endblock %}</body></html>"#,
+            r#"<!doctype html><html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body>{% block content %}{% endblock %}</body></html>"#,
         )
         .await
         .expect("failed to write base template");
@@ -4899,7 +4900,7 @@ mod tests {
             .expect("failed to create template root");
         fs::write(
             template_root.join("base_template.html"),
-            r#"<!doctype html><html><body><div class="shell">{% block content %}{% endblock %}</div></body></html>"#,
+            r#"<!doctype html><html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body><div class="shell">{% block content %}{% endblock %}</div></body></html>"#,
         )
         .await
         .expect("failed to write base template");
@@ -4957,7 +4958,7 @@ mod tests {
             .expect("failed to create template root");
         fs::write(
             template_root.join("base_template.html"),
-            r#"<!doctype html><html><body>{% block content %}{% endblock %}</body></html>"#,
+            r#"<!doctype html><html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body>{% block content %}{% endblock %}</body></html>"#,
         )
         .await
         .expect("failed to write base template");
@@ -5019,7 +5020,7 @@ mod tests {
             .expect("failed to create template root");
         fs::write(
             template_root.join("base_template.html"),
-            r#"<!doctype html><html><body>{% block content %}{% endblock %}</body></html>"#,
+            r#"<!doctype html><html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body>{% block content %}{% endblock %}</body></html>"#,
         )
         .await
         .expect("failed to write base template");
@@ -5089,7 +5090,7 @@ mod tests {
             .expect("failed to create template root");
         fs::write(
             template_root.join("base_template.html"),
-            r#"<!doctype html><html><body>{% block content %}{% endblock %}</body></html>"#,
+            r#"<!doctype html><html><head><title>{% block title %}{{page_title}}{% endblock %}</title></head><body>{% block content %}{% endblock %}</body></html>"#,
         )
         .await
         .expect("failed to write base template");
