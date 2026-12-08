@@ -1,6 +1,6 @@
 [package]
 name = "websites"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 default-run = "websites"
@@ -71,7 +71,8 @@ sqlx = { version = "0.9.1", features = [
     "sqlite",
 ] }
 tempfile = "3.27.0"
-tera = "1.20.1"
+tera = "2.4.0"
+tera-contrib = { version = "0.3.0", features = ["date"] }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = [
     "rt-multi-thread",
