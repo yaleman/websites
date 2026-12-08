@@ -20,11 +20,10 @@
 #![deny(clippy::indexing_slicing)]
 #![deny(clippy::unreachable)]
 
-use crate::constants::{
-    CUSTOMIZABLE_TEMPLATE_FILES, LOG_PATH, REQUIRED_TEMPLATES, SITE_TEMPLATES_DIR,
-};
+use crate::constants::{CUSTOMIZABLE_TEMPLATE_FILES, LOG_PATH, SITE_TEMPLATES_DIR};
 use crate::content_scan::expand_asset_shortcodes;
 use crate::images::{generate_thumbnail, mime_from_extension};
+use crate::site_templates::load_site_templates;
 use crate::web::SiteRole;
 use crate::{entities::PageType, errors::SiteError};
 use chrono::{DateTime, Datelike, Utc};
@@ -37,7 +36,7 @@ use sea_orm::{
     EntityTrait, ExprTrait, IntoActiveModel, QueryFilter, QueryOrder, Set,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::env;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -45,7 +44,7 @@ use std::str::FromStr;
 use tera::{Context, Tera};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
-use tracing::{debug, error};
+use tracing::error;
 use url::Url;
 use uuid::Uuid;
 
@@ -65,6 +64,7 @@ pub mod migration;
 pub mod oidc;
 pub mod publish;
 pub mod site_export;
+mod site_templates;
 pub mod telemetry;
 pub mod theme_registry;
 pub mod tls;
@@ -675,16 +675,6 @@ async fn render_content_html(
     .map_err(|err| SiteError::internal(format!("Failed to render markdown: {err:?}")))
 }
 
-fn absolute_log_path(path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        return path.to_path_buf();
-    }
-
-    env::current_dir()
-        .map(|cwd| cwd.join(path))
-        .unwrap_or_else(|_| path.to_path_buf())
-}
-
 fn push_unique_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
     if !paths.contains(&path) {
         paths.push(path);
@@ -712,134 +702,6 @@ fn bundled_site_templates_roots() -> Vec<PathBuf> {
     );
 
     roots
-}
-
-async fn load_template(
-    template_root: &Path,
-    override_root: &Path,
-    filename: &str,
-) -> Result<String, SiteError> {
-    let override_path = override_root.join(filename);
-    if let Ok(template) = fs::read_to_string(&override_path).await {
-        return Ok(template);
-    }
-
-    let template_path = template_root.join(filename);
-    match fs::read_to_string(&template_path).await {
-        Ok(template) => Ok(template),
-        Err(err) => {
-            debug!(
-                error=?err,
-                path=%absolute_log_path(&template_path).display(),
-                "Failed to load template, using fallback",
-            );
-            let configured_default_path = template_root
-                .parent()
-                .unwrap_or(template_root)
-                .join("default")
-                .join(filename);
-            let mut fallback_paths = Vec::new();
-            let bundled_roots = bundled_site_templates_roots();
-
-            if let Some(template_name) = template_root.file_name() {
-                for bundled_root in &bundled_roots {
-                    push_unique_path(
-                        &mut fallback_paths,
-                        bundled_root.join(template_name).join(filename),
-                    );
-                }
-            }
-
-            push_unique_path(&mut fallback_paths, configured_default_path);
-            for bundled_root in bundled_roots {
-                push_unique_path(
-                    &mut fallback_paths,
-                    bundled_root.join("default").join(filename),
-                );
-            }
-
-            let mut last_error = None;
-            for fallback_path in fallback_paths {
-                match fs::read_to_string(&fallback_path).await {
-                    Ok(fallback) => return Ok(fallback),
-                    Err(err) => {
-                        last_error = Some((fallback_path, err));
-                    }
-                }
-            }
-
-            let Some((fallback_path, fallback_error)) = last_error else {
-                error!(
-                    error=?err,
-                    path=%absolute_log_path(&template_path).display(),
-                    "Failed to load template and no fallback paths were generated"
-                );
-                return Err(SiteError::from(err));
-            };
-            error!(
-                error=?fallback_error,
-                path=%absolute_log_path(&fallback_path).display(),
-                "Failed to load fallback template"
-            );
-            Err(SiteError::from(fallback_error))
-        }
-    }
-}
-
-async fn load_site_templates(
-    template_root: &Path,
-    override_root: &Path,
-) -> Result<Tera, SiteError> {
-    let mut tera = Tera::default();
-    tera.autoescape_on(Vec::<&str>::new());
-    tera.register_filter("date", tera_contrib::dates::date);
-
-    let mut templates = BTreeMap::new();
-    for &name in REQUIRED_TEMPLATES.iter().chain(&["base_template.html"]) {
-        templates.insert(
-            name.to_string(),
-            load_template(template_root, override_root, name).await?,
-        );
-    }
-
-    let template_dir_glob = glob::glob(
-        template_root
-            .join("**/*.html")
-            .to_str()
-            .ok_or_else(|| SiteError::internal("invalid template directory path"))?,
-    )
-    .map_err(|error| SiteError::internal(format!("failed to read template directory: {error}")))?;
-
-    for path in template_dir_glob.flatten() {
-        if let Some(name) = path.file_name().and_then(|name| name.to_str())
-            && !templates.contains_key(name)
-            && path.is_file()
-        {
-            let contents = fs::read_to_string(&path).await.inspect_err(
-                |err| error!(error=?err, path=?path.display(), "Failed to read template!"),
-            )?;
-            templates.insert(name.to_string(), contents);
-        }
-    }
-
-    // Tera 2 validates include and component references at registration time.
-    // Register as a batch so a dependency need not sort before its caller.
-    loop {
-        match tera.add_raw_templates(&templates) {
-            Ok(()) => return Ok(tera),
-            Err(err) => {
-                if let tera::ErrorKind::MissingParent { parent, .. } = err.kind()
-                    && !templates.contains_key(parent)
-                {
-                    let contents = load_template(template_root, override_root, parent).await?;
-                    templates.insert(parent.clone(), contents);
-                } else {
-                    error!(error=?err, "Failed to load site templates");
-                    return Err(SiteError::from(err));
-                }
-            }
-        }
-    }
 }
 
 async fn copy_directory_recursive(
