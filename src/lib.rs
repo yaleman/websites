@@ -794,7 +794,7 @@ async fn add_raw_template(
     contents: &str,
 ) -> Result<(), SiteError> {
     if let Err(err) = tera.add_raw_template(name, contents) {
-        if let tera::ErrorKind::MissingParent { parent, .. } = &err.kind {
+        if let tera::ErrorKind::MissingParent { parent, .. } = err.kind() {
             if tera
                 .get_template_names()
                 .collect::<Vec<_>>()
@@ -831,7 +831,7 @@ async fn load_site_templates(
     override_root: &Path,
 ) -> Result<Tera, SiteError> {
     let mut tera = Tera::default();
-    tera.autoescape_on(vec![]);
+    tera.autoescape_on(Vec::<&str>::new());
 
     let mut loaded_templates = HashSet::new();
 
