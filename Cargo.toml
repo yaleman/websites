@@ -46,9 +46,17 @@ reqwest = { version = "0.12.28", default-features = false, features = [
     "json",
     "multipart",
 ] }
-russh = { version = "0.65.4", default-features = false, features = [
+# Russh 0.66 made previously built-in algorithms opt-in when defaults are disabled.
+russh = { version = "0.66.1", default-features = false, features = [
     "aws-lc-rs",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
     "flate2",
+    "hash-sha1",
+    "kex-dh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-encryption",
 ] }
 rustls = "0.23.46"
 sea-orm = { version = "2.0.4", features = [
