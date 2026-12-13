@@ -36,6 +36,10 @@ updates:
   multi-ecosystem-group: dependencies
   cooldown:
     default-days: 7
+  ignore:
+  # openapi-typescript uses the compiler factory API removed in TypeScript 7.
+  - dependency-name: typescript
+    versions: ["7.x"]
   groups:
     npm:
       patterns:
