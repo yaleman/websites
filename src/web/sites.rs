@@ -301,56 +301,19 @@ pub(crate) fn site_template_reset_href(site_id: Uuid, file_name: &str) -> String
     format!("/admin/site/{site_id}/settings/templates/{file_name}/reset")
 }
 
-pub(crate) async fn describe_template_source_origin(
-    templates_root: &StdPath,
-    upload_root: &StdPath,
-    site_id: Uuid,
+fn template_source_label(
+    origin: crate::site_templates::TemplateOrigin,
     template_name: &str,
-    file_name: &str,
-) -> Result<(String, bool), SiteError> {
-    let override_path =
-        resolve_site_template_override_root_with_upload_root(upload_root, site_id).join(file_name);
-    if fs::metadata(&override_path).await.is_ok() {
-        return Ok(("site override".to_string(), true));
+) -> String {
+    match origin {
+        crate::site_templates::TemplateOrigin::Theme => {
+            format!("shared template ({template_name})")
+        }
+        crate::site_templates::TemplateOrigin::Default => {
+            format!("default template ({DEFAULT_TEMPLATE_NAME})")
+        }
+        origin => origin.label().to_string(),
     }
-
-    let shared_path = templates_root.join(template_name).join(file_name);
-    if fs::metadata(&shared_path).await.is_ok() {
-        return Ok((format!("shared template ({template_name})"), false));
-    }
-
-    Ok((format!("default template ({DEFAULT_TEMPLATE_NAME})"), false))
-}
-
-pub(crate) async fn load_editable_template_source(
-    templates_root: &StdPath,
-    upload_root: &StdPath,
-    site_id: Uuid,
-    template_name: &str,
-    file_name: &str,
-) -> Result<(String, String, bool), SiteError> {
-    let override_path =
-        resolve_site_template_override_root_with_upload_root(upload_root, site_id).join(file_name);
-    if let Ok(source) = fs::read_to_string(&override_path).await {
-        return Ok((source, "site override".to_string(), true));
-    }
-
-    let shared_path = templates_root.join(template_name).join(file_name);
-    if let Ok(source) = fs::read_to_string(&shared_path).await {
-        return Ok((source, format!("shared template ({template_name})"), false));
-    }
-
-    let default_path = templates_root.join(DEFAULT_TEMPLATE_NAME).join(file_name);
-    let source = fs::read_to_string(&default_path).await.map_err(|error| {
-        SiteError::internal(format!(
-            "failed to load default template {file_name}: {error}"
-        ))
-    })?;
-    Ok((
-        source,
-        format!("default template ({DEFAULT_TEMPLATE_NAME})"),
-        false,
-    ))
 }
 
 pub(crate) async fn build_site_template_file_rows(
@@ -361,14 +324,22 @@ pub(crate) async fn build_site_template_file_rows(
 ) -> Result<Vec<AdminSiteTemplateFileRow>, SiteError> {
     let mut rows = Vec::with_capacity(CUSTOMIZABLE_TEMPLATE_FILES.len());
     for file_name in CUSTOMIZABLE_TEMPLATE_FILES {
-        let (source_origin, override_exists) = describe_template_source_origin(
-            templates_root,
-            upload_root,
-            site_id,
-            template_name,
-            file_name,
+        let override_exists = fs::metadata(
+            resolve_site_template_override_root_with_upload_root(upload_root, site_id)
+                .join(file_name),
         )
-        .await?;
+        .await
+        .is_ok();
+        let source_origin = if override_exists {
+            "site override".to_string()
+        } else if fs::metadata(templates_root.join(template_name).join(file_name))
+            .await
+            .is_ok()
+        {
+            format!("shared template ({template_name})")
+        } else {
+            format!("default template ({DEFAULT_TEMPLATE_NAME})")
+        };
         rows.push(AdminSiteTemplateFileRow {
             file_name: file_name.to_string(),
             source_origin,
@@ -1266,19 +1237,61 @@ pub(crate) async fn admin_site_template_editor(
     Path((site_id, file_name)): Path<(Uuid, String)>,
     Query(query): Query<SiteTemplateEditorQuery>,
 ) -> Result<AdminSiteTemplateEditorTemplate, SiteError> {
-    require_site_role(&state, &session, site_id, SiteRole::Owner).await?;
-    let file_name = validate_customizable_template_file(&file_name)?;
-    let site = get_by_id(state.db.as_ref(), site_id)
-        .await
-        .map_err(|error| SiteError::internal(format!("failed to load site {site_id}: {error}")))?;
-    let (source, source_origin, override_exists) = load_editable_template_source(
-        state.site_templates_root.as_path(),
-        state.upload_root.as_path(),
-        site.id,
-        &site.template_name,
-        file_name,
+    render_site_template_editor(&state, &session, site_id, &file_name, Some(query), None).await
+}
+
+pub(crate) async fn admin_site_template_validate(
+    State(state): State<AdminState>,
+    session: Session,
+    Path((site_id, file_name)): Path<(Uuid, String)>,
+    Form(form): Form<UpdateSiteTemplateOverrideForm>,
+) -> Result<AdminSiteTemplateEditorTemplate, SiteError> {
+    render_site_template_editor(
+        &state,
+        &session,
+        site_id,
+        &file_name,
+        None,
+        Some(form.source),
     )
-    .await?;
+    .await
+}
+
+async fn render_site_template_editor(
+    state: &AdminState,
+    session: &Session,
+    site_id: Uuid,
+    file_name: &str,
+    query: Option<SiteTemplateEditorQuery>,
+    draft: Option<String>,
+) -> Result<AdminSiteTemplateEditorTemplate, SiteError> {
+    require_site_role(state, session, site_id, SiteRole::Owner).await?;
+    let file_name = validate_customizable_template_file(file_name)?;
+    let site = get_by_id(state.db.as_ref(), site_id).await?;
+    let theme_root = state.site_templates_root.join(&site.template_name);
+    let override_root =
+        resolve_site_template_override_root_with_upload_root(state.upload_root.as_path(), site_id);
+    let stored =
+        crate::site_templates::resolve_template_source(&theme_root, &override_root, file_name)
+            .await;
+    let override_exists = fs::metadata(override_root.join(file_name)).await.is_ok();
+    let source_origin = match &stored {
+        Ok(source) => template_source_label(source.origin, &site.template_name),
+        Err(_) => "unavailable".to_string(),
+    };
+    let (source, validation) = match draft {
+        Some(draft) => {
+            let result = crate::site_templates::validate_template_draft(
+                &theme_root,
+                &override_root,
+                file_name,
+                &draft,
+            )
+            .await;
+            (draft, Some(result))
+        }
+        None => (stored?.text, None),
+    };
 
     let template_shared = AdminTemplateData::new(&format!("Template Override: {file_name}"))
         .with_site_context(&site)
@@ -1290,9 +1303,9 @@ pub(crate) async fn admin_site_template_editor(
             ),
             AdminLink::new(&format!("/admin/site/{site_id}/render"), "Render site"),
         ]);
-    let template_shared = if query.saved.is_some() {
+    let template_shared = if query.as_ref().is_some_and(|query| query.saved.is_some()) {
         template_shared.with_toast_message(&"Template override saved.", &"saved")
-    } else if query.reset.is_some() {
+    } else if query.is_some_and(|query| query.reset.is_some()) {
         template_shared.with_toast_message(&"Template override reset.", &"reset")
     } else {
         template_shared
@@ -1307,6 +1320,7 @@ pub(crate) async fn admin_site_template_editor(
         source,
         source_origin,
         override_exists,
+        validation,
     })
 }
 

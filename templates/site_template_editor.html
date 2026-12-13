@@ -22,16 +22,37 @@
 </section>
 
 <section class="surface grid gap-4 p-4 md:p-6">
-  <form method="post" action class="stack-form">
+  <form method="post" action="/admin/site/{{ site_id }}/settings/templates/{{ file_name }}" class="stack-form">
     <div class="form-field">
       <label for="source">Template Source</label>
-      <textarea id="source" name="source" rows="28">{{ source }}</textarea>
+      <textarea id="source" name="source" rows="28">
+{{ source }}</textarea>
     </div>
 
     <div class="form-actions">
       <button type="submit" class="save">Save override</button>
+      <button type="submit" formaction="/admin/site/{{ site_id }}/settings/templates/{{ file_name }}/validate#template-validation">Validate templates</button>
     </div>
   </form>
+  {% if let Some(result) = validation %}
+  <div id="template-validation" role="status" aria-label="Template validation" class="grid min-w-0 gap-2 rounded-lg border border-slate-300 p-3">
+    {% match result %}
+    {% when Ok(_) %}
+    <p><strong>Templates passed structural validation.</strong></p>
+    <p>Preview with real content to check rendering. Nothing was saved or published.</p>
+    {% when Err(diagnostic) %}
+    <p><strong>Template validation failed.</strong> Nothing was saved or published.</p>
+    <pre class="min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{{ diagnostic.details }}</pre>
+    {% if !diagnostic.overrides.is_empty() %}
+    <ul>
+      {% for (name, origin) in diagnostic.overrides %}
+      <li><code>{{ name }}</code>: {{ origin }}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% endmatch %}
+  </div>
+  {% endif %}
 </section>
 
 {% if override_exists %}

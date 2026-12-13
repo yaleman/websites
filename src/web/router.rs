@@ -192,6 +192,10 @@ pub(crate) fn build_admin_app(
             get(admin_site_template_editor).post(admin_site_template_override_update),
         )
         .route(
+            "/admin/site/{site_id}/settings/templates/{file_name}/validate",
+            axum::routing::post(admin_site_template_validate),
+        )
+        .route(
             "/admin/site/{site_id}/settings/templates/{file_name}/reset",
             axum::routing::post(admin_site_template_override_reset),
         )

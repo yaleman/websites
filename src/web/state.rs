@@ -478,6 +478,7 @@ pub(crate) struct AdminSiteTemplateEditorTemplate {
     pub(crate) source: String,
     pub(crate) source_origin: String,
     pub(crate) override_exists: bool,
+    pub(crate) validation: Option<Result<(), crate::site_templates::TemplateDiagnostic>>,
 }
 
 #[allow(dead_code)]
