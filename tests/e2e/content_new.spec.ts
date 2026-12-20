@@ -470,7 +470,7 @@ test.describe("content new editor", () => {
 				"Plain intro! tail",
 			);
 
-			await page.locator(".ProseMirror p").first().locator("strong").click();
+			await placeCaretInEditor(page, ".ProseMirror p:first-of-type strong", "ta");
 			await expect(boldButton).toHaveAttribute("aria-pressed", "true");
 			await expect(sizeSelect).toHaveValue("normal");
 
